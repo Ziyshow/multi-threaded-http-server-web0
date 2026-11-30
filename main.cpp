@@ -16,6 +16,10 @@
 #include <cstring>
 #include <cerrno>
 #include <csignal>
+#include <cstdlib>
+#include <climits>
+#include <algorithm>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/socket.h>
@@ -384,8 +388,168 @@ private:
 };
 
 // =============================================================================
-// 4. HTTP İSTEK İŞLEYİCİ (Güncellenmiş & Güvenli)
+// 4. HTTP İSTEK İŞLEYİCİ & STATİK DOSYA SUNUCUSU (File System)
 // =============================================================================
+static const char* WEB_ROOT_DIR = "www";   // Dosyaların servis edildiği kök klasör
+static std::string g_web_root;             // realpath ile çözümlenmiş mutlak kök yol
+
+// www/ klasörünü (yoksa) ve varsayılan index.html dosyasını hazırlar.
+bool init_web_root() {
+    struct stat st{};
+    if (stat(WEB_ROOT_DIR, &st) != 0) {
+        if (mkdir(WEB_ROOT_DIR, 0755) != 0) return false;
+    }
+
+    std::string index_path = std::string(WEB_ROOT_DIR) + "/index.html";
+    if (stat(index_path.c_str(), &st) != 0) {
+        std::ofstream f(index_path);
+        f << "<!DOCTYPE html><html><head><meta charset=\"UTF-8\"><title>WEB O</title></head>"
+             "<body><h1>200 OK</h1><p>Multi-threaded Server Calisiyor.</p></body></html>";
+    }
+
+    char resolved[PATH_MAX];
+    if (realpath(WEB_ROOT_DIR, resolved) == nullptr) return false;
+    g_web_root = resolved;
+    return true;
+}
+
+const char* status_text(int code) {
+    switch (code) {
+        case 200: return "OK";
+        case 400: return "Bad Request";
+        case 403: return "Forbidden";
+        case 404: return "Not Found";
+        case 405: return "Method Not Allowed";
+        default:  return "Error";
+    }
+}
+
+// Dosya uzantısından Content-Type belirler.
+std::string get_mime_type(const std::string& path) {
+    size_t dot = path.rfind('.');
+    if (dot == std::string::npos) return "application/octet-stream";
+    std::string ext = path.substr(dot + 1);
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+
+    if (ext == "html" || ext == "htm") return "text/html; charset=UTF-8";
+    if (ext == "css")  return "text/css; charset=UTF-8";
+    if (ext == "js")   return "application/javascript; charset=UTF-8";
+    if (ext == "json") return "application/json; charset=UTF-8";
+    if (ext == "txt")  return "text/plain; charset=UTF-8";
+    if (ext == "png")  return "image/png";
+    if (ext == "jpg" || ext == "jpeg") return "image/jpeg";
+    if (ext == "gif")  return "image/gif";
+    if (ext == "svg")  return "image/svg+xml";
+    if (ext == "ico")  return "image/x-icon";
+    if (ext == "pdf")  return "application/pdf";
+    return "application/octet-stream";
+}
+
+// Non-blocking sokete verinin tamamını yazar (kısmi yazma ve EAGAIN yönetimi).
+bool send_all(int fd, const char* data, size_t len) {
+    size_t total = 0;
+    int stalls = 0;
+    while (total < len) {
+        ssize_t n = write(fd, data + total, len - total);
+        if (n > 0) {
+            total += static_cast<size_t>(n);
+            g_metrics.bytes_sent += static_cast<uint64_t>(n);
+            stalls = 0;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd pfd{};
+            pfd.fd = fd;
+            pfd.events = POLLOUT;
+            if (poll(&pfd, 1, 50) == 0 && ++stalls > 100) return false; // ~5 sn takılma
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+void send_error(int fd, int code, bool head_only) {
+    std::string title = std::to_string(code) + " " + status_text(code);
+    std::string body = "<!DOCTYPE html><html><head><meta charset=\"UTF-8\"><title>" + title +
+                       "</title></head><body><h1>" + title + "</h1></body></html>";
+    std::string header = "HTTP/1.1 " + title + "\r\n"
+                         "Content-Type: text/html; charset=UTF-8\r\n"
+                         "Content-Length: " + std::to_string(body.size()) + "\r\n"
+                         "Connection: close\r\n";
+    if (code == 405) header += "Allow: GET, HEAD\r\n";
+    header += "\r\n";
+
+    if (!send_all(fd, header.data(), header.size())) return;
+    if (!head_only) send_all(fd, body.data(), body.size());
+}
+
+// İstek hedefini (örn. "/css/style.css?v=1") www/ altındaki gerçek dosya yoluna çevirir.
+// Dönüş: 200 = başarılı (out_path dolu), 400 = hatalı istek, 403 = yasak, 404 = bulunamadı
+int resolve_request_path(const std::string& target, std::string& out_path) {
+    std::string path = target;
+    size_t q = path.find_first_of("?#");
+    if (q != std::string::npos) path.erase(q);
+
+    if (path.empty() || path[0] != '/') return 400;
+    if (path.find('\0') != std::string::npos || path.find('\\') != std::string::npos) return 400;
+    if (path.find("..") != std::string::npos) return 403;   // dizin dışına çıkma denemesi
+    if (path.back() == '/') path += "index.html";
+
+    // realpath sembolik bağları da çözer; sonuç kök dizinin dışına çıkıyorsa reddedilir.
+    char resolved[PATH_MAX];
+    if (realpath((g_web_root + path).c_str(), resolved) == nullptr) return 404;
+    std::string real = resolved;
+
+    bool inside_root = real.compare(0, g_web_root.size(), g_web_root) == 0 &&
+                       (real.size() == g_web_root.size() || real[g_web_root.size()] == '/');
+    if (!inside_root) return 403;
+
+    out_path = real;
+    return 200;
+}
+
+// Dosyayı open/fstat/read ile okuyup istemciye gönderir. Okuma tamponu olarak
+// MemoryPool'dan alınmış bloğu (PooledBuffer) yeniden kullanır.
+void serve_file(int client_fd, const std::string& path, bool head_only, PooledBuffer& buffer) {
+    int file_fd = open(path.c_str(), O_RDONLY);
+    if (file_fd < 0) {
+        send_error(client_fd, errno == EACCES ? 403 : 404, head_only);
+        return;
+    }
+
+    struct stat st{};
+    if (fstat(file_fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(file_fd);
+        send_error(client_fd, 404, head_only);
+        return;
+    }
+
+    std::string header = "HTTP/1.1 200 OK\r\n"
+                         "Content-Type: " + get_mime_type(path) + "\r\n"
+                         "Content-Length: " + std::to_string(static_cast<long long>(st.st_size)) + "\r\n"
+                         "Connection: close\r\n"
+                         "\r\n";
+
+    if (send_all(client_fd, header.data(), header.size()) && !head_only) {
+        while (true) {
+            ssize_t n = read(file_fd, buffer.get(), buffer.capacity());
+            if (n > 0) {
+                if (!send_all(client_fd, buffer.get(), static_cast<size_t>(n))) break;
+            } else if (n == 0) {
+                break;
+            } else if (errno == EINTR) {
+                continue;
+            } else {
+                LOG_ERROR("Dosya okuma hatasi (" + path + "): " + std::string(strerror(errno)));
+                break;
+            }
+        }
+    }
+    close(file_fd);
+}
+
 void handle_client(int client_fd, MemoryPool& memory_pool) {
     g_metrics.active_connections++;
     PooledBuffer buffer(memory_pool);
@@ -423,36 +587,35 @@ void handle_client(int client_fd, MemoryPool& memory_pool) {
     if (total_bytes_read > 0) {
         g_metrics.total_requests++;
 
-        std::string response = 
-            "HTTP/1.1 200 OK\r\n"
-            "Content-Type: text/html; charset=UTF-8\r\n"
-            "Content-Length: 95\r\n"
-            "Connection: close\r\n"
-            "\r\n"
-            "<!DOCTYPE html><html><body><h1>200 OK</h1><p>Multi-threaded Server Calisiyor.</p></body></html>";
-        
-        size_t to_send = response.size();
-        size_t total_sent = 0;
+        // İstek satırını (örn. "GET /index.html HTTP/1.1") ayrıştır.
+        // Tampon, dosya okurken yeniden kullanılacağı için önce kopyalanır.
+        std::string request(buffer.get(), static_cast<size_t>(total_bytes_read));
+        size_t line_end = request.find("\r\n");
 
-        while (total_sent < to_send) {
-            ssize_t sent = write(client_fd, response.c_str() + total_sent, to_send - total_sent);
-            if (sent > 0) {
-                total_sent += sent;
-            } else if (sent < 0) {
-                if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                    struct pollfd pfd;
-                    pfd.fd = client_fd;
-                    pfd.events = POLLOUT;
-                    poll(&pfd, 1, 50);
-                    continue;
-                }
-                LOG_ERROR("Socket yazma hatasi (fd: " + std::to_string(client_fd) + "): " + std::string(strerror(errno)));
-                break;
+        if (line_end == std::string::npos) {
+            send_error(client_fd, 400, false);
+        } else {
+            std::istringstream line(request.substr(0, line_end));
+            std::string method, target, version;
+            line >> method >> target >> version;
+            bool head_only = (method == "HEAD");
+
+            if (method != "GET" && method != "HEAD") {
+                LOG_WARN("HTTP 405 " + method + " " + target);
+                send_error(client_fd, 405, false);
+            } else if (target.empty() || version.compare(0, 5, "HTTP/") != 0) {
+                send_error(client_fd, 400, head_only);
             } else {
-                break;
+                std::string file_path;
+                int status = resolve_request_path(target, file_path);
+                if (status == 200) {
+                    serve_file(client_fd, file_path, head_only, buffer);
+                } else {
+                    LOG_WARN("HTTP " + std::to_string(status) + " " + method + " " + target);
+                    send_error(client_fd, status, head_only);
+                }
             }
         }
-        g_metrics.bytes_sent += total_sent;
     }
 
     shutdown(client_fd, SHUT_WR);
@@ -675,6 +838,12 @@ int main() {
 
     Logger::get_instance().set_log_file("server.log");
     LOG_INFO("HTTP Sunucu baslatiliyor... Port: " + std::to_string(PORT));
+
+    if (!init_web_root()) {
+        LOG_ERROR("Web kok dizini (www/) hazirlanamadi: " + std::string(strerror(errno)));
+        return 1;
+    }
+    LOG_INFO("Statik dosya sunucusu hazir. Kok dizin: " + g_web_root);
 
     MemoryPool memory_pool(POOL_BLOCK_SIZE, POOL_BLOCK_COUNT);
     LOG_INFO("Memory Pool olusturuldu (4 MB pre-allocated).");
